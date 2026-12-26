@@ -85,7 +85,7 @@ const SPEECH_LANG = "ro-RO";
 // not baked into the browser's own (short, non-configurable) end-of-speech
 // heuristic — see startMicrophoneListening's continuous=true comment for
 // why that heuristic can't be used directly.
-const SILENCE_TIMEOUT_MS = 2000;
+const SILENCE_TIMEOUT_MS = 900;
 // Only used if `tenant` hasn't loaded yet when the call starts (a slow
 // GET /api/tenants/:id, or the caller hasn't set a tenant id at all) —
 // under normal use, the greeting comes from the exact same
