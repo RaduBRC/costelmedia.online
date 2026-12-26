@@ -104,6 +104,8 @@ interface CallGroqOptions {
   jsonMode?: boolean;
   /** When given, this call's real token usage (Groq's own count, not an estimate) is logged to usage_events — see the cost-visibility work in 023_voice_improvements.sql. Omitted for calls with no tenant context yet (there isn't one to attribute cost to). */
   tenantId?: string;
+  /** "low" trades some deliberation for speed. */
+  reasoningEffort?: "low";
 }
 
 /**
@@ -124,6 +126,7 @@ export async function callGroq(messages: GroqMessage[], options: CallGroqOptions
     model: GROQ_MODEL,
     messages,
     temperature: 0.3,
+    ...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
   };
   if (options.tools && options.tools.length > 0) {
     body["tools"] = options.tools;
@@ -225,7 +228,7 @@ async function assessTone(message: string, tenantId: string): Promise<ToneAssess
       },
       { role: "user", content: message },
     ],
-    { jsonMode: true, tenantId },
+    { jsonMode: true, tenantId, reasoningEffort: "low" },
   );
 
   if (!response.content) {
@@ -673,7 +676,19 @@ export async function processClientMessage(
   }
 
   const clientProfile = await getOrCreateClientProfile(tenantId, clientPhone);
-  const { tone, updatedProfile } = await assessAndPersistTone(tenantId, clientProfile, sanitizedMessage);
+  // On a live call, waiting for the tone read before even starting the answer
+  // is dead air: run it alongside and collect it at the end.
+  const isLive = channel === "ai_voice";
+  const toneTask = assessAndPersistTone(tenantId, clientProfile, sanitizedMessage);
+  const tonePromise = isLive
+    ? toneTask.catch((error: unknown) => {
+        console.error("Tone assessment failed:", error);
+        return { tone: NEUTRAL_TONE_ASSESSMENT, updatedProfile: clientProfile };
+      })
+    : toneTask;
+  const assessed = isLive ? null : await tonePromise;
+  const toneOf = async (): Promise<ToneAssessment> => (await tonePromise).tone;
+  const speed = isLive ? { reasoningEffort: "low" as const } : {};
   // Queried fresh every turn, not cached — an edit made in the dashboard's
   // Services tab a moment ago is already what the *next* message sees,
   // with nothing to invalidate. See services.ts's own header comment. Same
@@ -684,7 +699,7 @@ export async function processClientMessage(
   ]);
 
   const conversation: GroqMessage[] = [
-    { role: "system", content: buildSystemPrompt(tenant, updatedProfile, tone, channel, activeServices, activeFaqs) },
+    { role: "system", content: buildSystemPrompt(tenant, assessed?.updatedProfile ?? clientProfile, assessed?.tone, channel, activeServices, activeFaqs) },
     ...conversationHistory.map((turn): GroqMessage => ({ role: turn.role, content: turn.content })),
     { role: "user", content: sanitizedMessage },
   ];
@@ -699,10 +714,11 @@ export async function processClientMessage(
         tools: channel === "ai_voice" ? VOICE_TOOLS : TOOLS,
         toolChoice: isLastRound ? "none" : "auto",
         tenantId,
+        ...speed,
       });
 
       if (!response.tool_calls || response.tool_calls.length === 0) {
-        return withOutcome({ reply: finalizeReply(response.content ?? "", tenant, channel, sanitizedMessage), toneAssessment: tone, actionsTaken }, outcome);
+        return withOutcome({ reply: finalizeReply(response.content ?? "", tenant, channel, sanitizedMessage), toneAssessment: await toneOf(), actionsTaken }, outcome);
       }
 
       conversation.push(response);
@@ -712,8 +728,8 @@ export async function processClientMessage(
     }
 
     // Exhausted tool rounds without a final answer; ask once more with tools disabled.
-    const finalResponse = await callGroq(conversation, { toolChoice: "none", tenantId });
-    return withOutcome({ reply: finalizeReply(finalResponse.content ?? "", tenant, channel, sanitizedMessage), toneAssessment: tone, actionsTaken }, outcome);
+    const finalResponse = await callGroq(conversation, { toolChoice: "none", tenantId, ...speed });
+    return withOutcome({ reply: finalizeReply(finalResponse.content ?? "", tenant, channel, sanitizedMessage), toneAssessment: await toneOf(), actionsTaken }, outcome);
   } catch (error) {
     if (error instanceof GroqUnavailableError) {
       // Previously silent — the client only ever saw the generic
@@ -722,7 +738,7 @@ export async function processClientMessage(
       // symptom and took a direct curl to Groq's API to actually
       // diagnose, since nothing here said so.
       console.error(`[groqAgent] Falling back to generic reply for tenant ${tenantId}: ${error.message}`);
-      return fallbackResult(tone);
+      return fallbackResult(await toneOf());
     }
     throw error;
   }

@@ -50,18 +50,11 @@ function isResultsMessage(value: { type: string }): value is DeepgramResultsMess
  * audio transcoding is needed — inbound Twilio "media" payloads are
  * forwarded to `sendAudio` as-is.
  */
-// How long the caller has to go silent before Deepgram considers their
-// turn over. Lowered from the original 300/1000 after live feedback that
-// the agent waited noticeably too long to respond — 1000ms of required
-// silence reads as a real, human-perceptible pause on a phone call, on
-// top of Deepgram's own endpointing delay. Not dropped further than this:
-// below roughly 500ms, a caller's normal mid-sentence pause ("da, deci...
-// <breath> ...aș vrea") risks being read as the end of their turn,
-// which would be a worse regression (the agent talking over them) than
-// the slower-response complaint this fixes. Both overridable via env var
-// without a code change if real call data says otherwise.
-const ENDPOINTING_MS = Number(process.env["DEEPGRAM_ENDPOINTING_MS"] ?? 250);
-const UTTERANCE_END_MS = Number(process.env["DEEPGRAM_UTTERANCE_END_MS"] ?? 600);
+// speech_final (after ENDPOINTING_MS of silence) is what normally ends a turn.
+// UtteranceEnd is only the fallback for noisy lines, and Deepgram does not
+// accept less than 1000ms for it.
+const ENDPOINTING_MS = Number(process.env["DEEPGRAM_ENDPOINTING_MS"] ?? 300);
+const UTTERANCE_END_MS = Math.max(1000, Number(process.env["DEEPGRAM_UTTERANCE_END_MS"] ?? 1000));
 
 export function openDeepgramStream(callbacks: DeepgramStreamCallbacks): DeepgramStreamHandle {
   const apiKey = process.env["DEEPGRAM_API_KEY"];
@@ -103,8 +96,8 @@ export function openDeepgramStream(callbacks: DeepgramStreamCallbacks): Deepgram
 
     if (isResultsMessage(parsed)) {
       const transcript = parsed.channel?.alternatives?.[0]?.transcript;
-      if (transcript && transcript.length > 0) {
-        callbacks.onTranscript(transcript, parsed.is_final ?? false, parsed.speech_final ?? false);
+      if (transcript || parsed.speech_final) {
+        callbacks.onTranscript(transcript ?? "", parsed.is_final ?? false, parsed.speech_final ?? false);
       }
     } else if (parsed.type === "UtteranceEnd") {
       callbacks.onUtteranceEnd();

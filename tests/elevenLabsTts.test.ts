@@ -55,8 +55,8 @@ describe("stripMarkdownForSpeech", () => {
 });
 
 describe("conversational Romanian voice tuning", () => {
-  it("uses eleven_multilingual_v2 as the default model", () => {
-    expect(DEFAULT_MODEL_ID).toBe("eleven_multilingual_v2");
+  it("uses the low-latency flash model by default", () => {
+    expect(DEFAULT_MODEL_ID).toBe("eleven_flash_v2_5");
   });
 
   it("uses the retuned conversational voice settings", () => {

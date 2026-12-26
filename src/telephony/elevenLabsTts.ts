@@ -20,15 +20,10 @@
  * has a < 800ms round-trip target a "generate everything, then send" call
  * would blow before any audio could start playing.
  *
- * Model: `eleven_multilingual_v2` — ElevenLabs' highest-quality
- * general-purpose model (their Turbo/Flash variants trade quality for
- * lower latency instead), and the one they explicitly support Romanian
- * on. This *does* sit in tension with the telephony path's < 800ms
- * budget — multilingual_v2 is measurably slower to first-byte than
- * turbo_v2_5 was. That tradeoff is deliberate here (quality was
- * explicitly requested over speed); if voice latency becomes the
- * bottleneck in practice, the ELEVENLABS_MODEL_ID env var overrides this
- * without a code change.
+ * Model: `eleven_flash_v2_5` — the low-latency model, which also supports
+ * Romanian. On a live call the pause before the answer matters more than the
+ * last bit of voice quality. Set ELEVENLABS_MODEL_ID=eleven_multilingual_v2
+ * to go back to the richer, slower voice.
  *
  * Pitch/rate: ElevenLabs' API has no direct pitch or speech-rate
  * parameters (unlike the browser's SpeechSynthesis, which does — see
@@ -71,7 +66,7 @@ const REQUEST_TIMEOUT_MS = 5000;
  */
 export const DEFAULT_VOICE_ID = "GRHbHyXbUO8nF4YexVTa";
 
-export const DEFAULT_MODEL_ID = "eleven_multilingual_v2";
+export const DEFAULT_MODEL_ID = "eleven_flash_v2_5";
 
 // Second retuning pass, after live call feedback that 0.40/0.15 (this
 // file's previous values) introduced audible stutter/glitch artifacts on

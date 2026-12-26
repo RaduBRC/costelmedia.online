@@ -144,6 +144,17 @@ const PRE_ROLL_FRAMES = 50;
 const TURN_FAILED_REPLY = "Îmi cer scuze, nu am reușit să procesez. Puteți repeta, vă rog?";
 const VOICE_BLOCKED_REPLY = "Nu vă pot ajuta cu această solicitare. Dacă doriți o programare, vă ascult.";
 
+// If the answer takes longer than this, say something instead of leaving silence.
+const FILLER_AFTER_MS = 1500;
+const FILLER_REPLY = "O clipă, vă rog.";
+// Hums carry no meaning. Acknowledgements do, but shouldn't cut the agent off.
+const HUMS = new Set(["mhm", "mhmm", "mmm", "mm", "hm", "hmm", "aha", "ă", "ăă", "ăăă", "îî"]);
+const ACKNOWLEDGEMENTS = new Set([...HUMS, "da", "ok", "okay", "bine", "așa", "sigur", "mda"]);
+
+function onlyWordsFrom(text: string, words: Set<string>): boolean {
+  return (text.toLowerCase().match(/\p{L}+/gu) ?? []).every((word) => words.has(word));
+}
+
 type TwilioInboundMessage = TwilioStartMessage | TwilioMediaMessage | TwilioStopMessage | { event: "connected" | "mark" };
 
 function isTwilioMessage(value: unknown): value is TwilioInboundMessage {
@@ -180,6 +191,7 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
   let turnInFlight = false;
   let turnPending = false; // the caller finished speaking while a turn was still running
   let sessionReady = false;
+  let skippedStaleReply = false;
   // Audio is sent to Twilio far faster than it plays; marks tell us when playback really ends.
   let unplayedMarks = 0;
   const clientIp = clientIpFromUpgradeRequest(req);
@@ -301,8 +313,25 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
       }
 
       const llmStartedAt = Date.now();
-      const result = await processClientMessage(tenantId, callerPhone, transcript, "ai_voice", priorTurns);
+      let filler: Promise<void> = Promise.resolve();
+      const fillerTimer = setTimeout(() => {
+        if (!utteranceBuffer) filler = speak(activeStreamSid, FILLER_REPLY).catch(() => undefined);
+      }, FILLER_AFTER_MS);
+      const result = await processClientMessage(tenantId, callerPhone, transcript, "ai_voice", priorTurns).finally(() => {
+        clearTimeout(fillerTimer);
+      });
       const llmLatencyMs = Date.now() - llmStartedAt;
+      await filler;
+
+      // The caller added something while we were thinking: answer everything at
+      // once instead of talking over them with an outdated reply. Never skipped
+      // after a booking change, and never twice in a row (background chatter).
+      const changedBooking = Boolean(result.createdAppointmentId ?? result.cancelledAppointmentId);
+      if (!changedBooking && !skippedStaleReply && !onlyWordsFrom(utteranceBuffer, ACKNOWLEDGEMENTS)) {
+        skippedStaleReply = true;
+        return { llmLatencyMs, ttsFirstByteLatencyMs: null };
+      }
+      skippedStaleReply = false;
 
       // Sustained-frustration escalation (callSession.ts) — fires true
       // exactly once, on the turn that crosses the threshold. Appended to
@@ -364,7 +393,7 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
       streamSid = sid;
 
       const runTurn = (): void => {
-        if (utteranceBuffer.trim().length === 0 && utteranceAudioChunks.length === 0) {
+        if (utteranceBuffer.trim().length === 0) {
           return;
         }
         if (turnInFlight || !sessionReady) {
@@ -505,15 +534,23 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
 
       // Deepgram starts listening immediately, in parallel with the
       // greeting above — not after it. That way if the caller starts
-      // talking while the greeting is still playing, the existing
-      // onSpeechStarted barge-in handling below (interruptAgentSpeech +
+      // talking while the greeting is still playing, the
+      // onTranscript barge-in handling below (interruptAgentSpeech +
       // sendTwilioClear) cuts it off exactly like it would for any other
       // agent turn, rather than the caller having to wait it out.
       deepgram = openDeepgramStream({
-        onTranscript: (text, isFinal) => {
-          if (isFinal) {
+        onTranscript: (text, isFinal, speechFinal) => {
+          // Barge-in on real words only, so a cough or "mhm" doesn't cut the agent off.
+          if (streamSid && !onlyWordsFrom(text, ACKNOWLEDGEMENTS)) {
+            const wasSpeaking = interruptAgentSpeech(streamSid);
+            if (wasSpeaking || unplayedMarks > 0) {
+              sendTwilioClear(ws, streamSid);
+            }
+          }
+          if (isFinal && !onlyWordsFrom(text, HUMS)) {
             utteranceBuffer = utteranceBuffer.length > 0 ? `${utteranceBuffer} ${text}` : text;
           }
+          if (speechFinal) runTurn();
         },
         onUtteranceEnd: runTurn,
         onSpeechStarted: () => {
@@ -523,11 +560,6 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
           // Mid-sentence pauses also fire this: only trim when nothing is pending.
           if (utteranceBuffer.length === 0) {
             utteranceAudioChunks = utteranceAudioChunks.slice(-PRE_ROLL_FRAMES);
-          }
-          if (!streamSid) return;
-          const wasSpeaking = interruptAgentSpeech(streamSid);
-          if (wasSpeaking || unplayedMarks > 0) {
-            sendTwilioClear(ws, streamSid);
           }
         },
         onError: (error) => {
