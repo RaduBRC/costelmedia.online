@@ -35,6 +35,7 @@
  * tsconfig.scripts.json's `noEmit`), so it's free to use whichever
  * specifier form its own execution method actually needs.
  */
+import { randomBytes } from "node:crypto";
 import {
   createAuthUser,
   deleteAuthUser,
@@ -50,7 +51,8 @@ import {
 import type { Appointment, AppointmentStatus, BookingChannel, ClientProfile, FiveScale } from "../src/types/index.ts";
 
 const ADMIN_EMAIL = "admin@metrodental.com";
-const ADMIN_PASSWORD = "Password123!";
+// Never a fixed password: this repository is public.
+const ADMIN_PASSWORD = process.env["SEED_ADMIN_PASSWORD"] || randomBytes(18).toString("base64url");
 const TENANT_NAME = "Metro Dental Clinic";
 const TENANT_TIMEZONE = "America/New_York";
 const PLACEHOLDER_CALENDAR_ID = "metro-dental-demo@group.calendar.google.com";
@@ -249,7 +251,12 @@ async function main(): Promise<void> {
   log("");
   log("Done.");
   log(`  Tenant:       ${tenant.name} (${tenant.id})`);
-  log(`  Admin login:  ${ADMIN_EMAIL} / ${ADMIN_PASSWORD}`);
+  // An existing user keeps its old password, so only print one we just set.
+  log(
+    existingAdmin && !shouldReset
+      ? `  Admin login:  ${ADMIN_EMAIL} (password unchanged)`
+      : `  Admin login:  ${ADMIN_EMAIL} / ${ADMIN_PASSWORD}`,
+  );
   log(`  Clients:      ${clients.length}`);
   log(`  Appointments: ${appointments.length}`);
 }

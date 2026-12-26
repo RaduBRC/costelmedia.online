@@ -114,10 +114,11 @@ mirrored to a real calendar). On success it prints the tenant ID and the
 admin login:
 
 ```
-admin@metrodental.com / Password123!
+admin@metrodental.com / <random password printed once>
 ```
 
-Sign in with those at the dashboard to see the seeded data. (Not
+Set `SEED_ADMIN_PASSWORD` to choose the password yourself. Never seed a
+production database. Sign in with those at the dashboard to see the seeded data. (Not
 `ts-node` — see the comment at the top of `scripts/seedData.ts` for why;
 short version: `ts-node` 10.x's ESM loader doesn't work on modern Node,
 confirmed empirically, so the script runs via Node's own
