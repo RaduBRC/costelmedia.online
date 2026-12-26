@@ -29,6 +29,7 @@
  * never creates a Google event — nothing about the local Supabase write
  * changes.
  */
+import { zonedWallTimeToUtc } from "../agent/localTime.js";
 import { getValidGoogleOAuthAccessToken } from "../auth/googleOAuthTokens.js";
 import {
   getGoogleAccessToken,
@@ -109,41 +110,6 @@ async function authorizedFetch(tenantId: string, url: string, init: RequestInit)
 // ---------------------------------------------------------------------------
 
 const DATE_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-
-/**
- * Converts a civil wall-clock time (e.g. "09:00 on 2026-08-15 in
- * America/New_York") to the UTC instant it represents, correctly handling
- * each IANA zone's offset — including DST — for that specific date. Uses
- * the standard two-pass `Intl.DateTimeFormat` technique so no date-library
- * dependency is needed.
- */
-function zonedWallTimeToUtc(dateStr: string, hourMinute: string, timeZone: string): Date {
-  const initialGuess = new Date(`${dateStr}T${hourMinute}:00.000Z`);
-
-  const formatter = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    hourCycle: "h23",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-  const parts = formatter.formatToParts(initialGuess);
-  const part = (type: string): string => parts.find((p) => p.type === type)?.value ?? "00";
-
-  const wallClockAsUtc = Date.UTC(
-    Number(part("year")),
-    Number(part("month")) - 1,
-    Number(part("day")),
-    Number(part("hour")),
-    Number(part("minute")),
-    Number(part("second")),
-  );
-  const offsetMs = wallClockAsUtc - initialGuess.getTime();
-  return new Date(initialGuess.getTime() - offsetMs);
-}
 
 function weekdayOf(dateStr: string): Weekday {
   const utcIndex = new Date(`${dateStr}T00:00:00Z`).getUTCDay();
@@ -377,16 +343,27 @@ export async function bookSlot(tenantId: string, appointmentData: AppointmentReq
     console.warn(`[googleCalendarEngine] No Google Calendar connection for tenant ${tenantId} — booking locally only, no calendar event created.`);
   }
 
-  const appointment = await insertAppointment({
-    tenantId,
-    clientId: clientProfile.id,
-    googleEventId,
-    serviceType: appointmentData.serviceType,
-    startTime: startTime.toISOString(),
-    endTime: endTime.toISOString(),
-    status: "confirmed",
-    bookingChannel: appointmentData.bookingChannel,
-  });
+  let appointment;
+  try {
+    appointment = await insertAppointment({
+      tenantId,
+      clientId: clientProfile.id,
+      googleEventId,
+      serviceType: appointmentData.serviceType,
+      startTime: startTime.toISOString(),
+      endTime: endTime.toISOString(),
+      status: "confirmed",
+      bookingChannel: appointmentData.bookingChannel,
+    });
+  } catch (error) {
+    // Don't leave a calendar event for an appointment that was never saved.
+    if (googleEventId) {
+      await deleteCalendarEvent(tenantId, tenant.googleCalendarId, googleEventId).catch((cleanupError: unknown) => {
+        console.error(`[googleCalendarEngine] Orphaned calendar event ${googleEventId}:`, cleanupError);
+      });
+    }
+    throw error;
+  }
 
   // eventId is typed non-null (BookingConfirmation) — for a local-only
   // booking there's no real Google event id to report, so this falls

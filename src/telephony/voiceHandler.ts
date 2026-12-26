@@ -11,6 +11,7 @@ import type { NextFunction, Request, Response } from "express";
 import { resolveTwilioCredentials } from "../channels/twilioService.js";
 import { escapeXml, extractStringFields, stripChannelPrefix, verifyTwilioSignature } from "../channels/twilioSignature.js";
 import { getTenantTwilioRoutingByPhoneNumber } from "../db/supabase.js";
+import { createStreamToken } from "./streamToken.js";
 import { chatRateLimiter, webhookRateLimiter } from "../api/middleware/security.js";
 
 export const voiceRouter: express.Router = express.Router();
@@ -22,12 +23,13 @@ function buildStreamUrl(req: Request): string {
   return `${isSecure ? "wss" : "ws"}://${host}/api/v1/voice/stream`;
 }
 
-function buildConnectStreamTwiml(streamUrl: string, tenantId: string, callerPhone: string): string {
+function buildConnectStreamTwiml(streamUrl: string, tenantId: string, callerPhone: string, token: string): string {
   return (
     `<?xml version="1.0" encoding="UTF-8"?>` +
     `<Response><Connect><Stream url="${escapeXml(streamUrl)}">` +
     `<Parameter name="tenantId" value="${escapeXml(tenantId)}"/>` +
     `<Parameter name="callerPhone" value="${escapeXml(callerPhone)}"/>` +
+    `<Parameter name="token" value="${escapeXml(token)}"/>` +
     `</Stream></Connect></Response>`
   );
 }
@@ -70,7 +72,7 @@ voiceRouter.post(
 
       const streamUrl = buildStreamUrl(req);
       res.set("Content-Type", "text/xml");
-      res.status(200).send(buildConnectStreamTwiml(streamUrl, routing.tenantId, fromNumber));
+      res.status(200).send(buildConnectStreamTwiml(streamUrl, routing.tenantId, fromNumber, createStreamToken(credentials.authToken, routing.tenantId, fromNumber)));
     } catch (error) {
       next(error);
     }

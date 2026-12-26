@@ -127,7 +127,8 @@ export function openDeepgramStream(callbacks: DeepgramStreamCallbacks): Deepgram
     sendAudio(chunk: Buffer) {
       if (isOpen && socket.readyState === WebSocket.OPEN) {
         socket.send(chunk);
-      } else {
+      } else if (socket.readyState === WebSocket.CONNECTING) {
+        // Only queue while connecting; after a drop the queue would grow for the whole call.
         pendingChunks.push(chunk);
       }
     },

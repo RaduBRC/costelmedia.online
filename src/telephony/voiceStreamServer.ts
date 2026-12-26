@@ -22,6 +22,8 @@ import type { RawData, WebSocket } from "ws";
 import type { Server as HttpServer, IncomingMessage } from "node:http";
 import { processClientMessage } from "../agent/groqAgent.js";
 import { getVoiceGreeting } from "../agent/promptBuilder.js";
+import { resolveTwilioCredentials } from "../channels/twilioService.js";
+import { verifyStreamToken } from "./streamToken.js";
 import { getTenantById, insertServiceFailure, insertUsageEvent, insertVoiceCallMetric, listServices } from "../db/supabase.js";
 import {
   appendTranscriptTurn,
@@ -46,7 +48,7 @@ import {
 import { rawDataToUtf8String } from "./rawData.js";
 import { transcribeWithWhisper } from "./whisperStt.js";
 import type { ConversationTurn, Service, Tenant } from "../types/index.js";
-import { evaluateThreat, GENERIC_BLOCKED_REPLY } from "../security/threatSentinel.js";
+import { evaluateThreat } from "../security/threatSentinel.js";
 
 /** Appended to the reply on the turn a call crosses the sustained-frustration threshold (callSession.ts's recordToneSignal) — offers a human follow-up without ending the call outright, since the caller may still want to keep going. */
 const ESCALATION_OFFER_MESSAGE =
@@ -127,7 +129,7 @@ interface TwilioStartMessage {
   start: {
     streamSid: string;
     callSid: string;
-    customParameters?: { tenantId?: string; callerPhone?: string };
+    customParameters?: { tenantId?: string; callerPhone?: string; token?: string };
   };
 }
 interface TwilioMediaMessage {
@@ -137,6 +139,11 @@ interface TwilioMediaMessage {
 interface TwilioStopMessage {
   event: "stop";
 }
+// ~1s of 20ms frames, kept from before Deepgram notices speech so Whisper hears the first word.
+const PRE_ROLL_FRAMES = 50;
+const TURN_FAILED_REPLY = "Îmi cer scuze, nu am reușit să procesez. Puteți repeta, vă rog?";
+const VOICE_BLOCKED_REPLY = "Nu vă pot ajuta cu această solicitare. Dacă doriți o programare, vă ascult.";
+
 type TwilioInboundMessage = TwilioStartMessage | TwilioMediaMessage | TwilioStopMessage | { event: "connected" | "mark" };
 
 function isTwilioMessage(value: unknown): value is TwilioInboundMessage {
@@ -171,6 +178,10 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
   // each turn, so this never grows to cover the whole call.
   let utteranceAudioChunks: Buffer[] = [];
   let turnInFlight = false;
+  let turnPending = false; // the caller finished speaking while a turn was still running
+  let sessionReady = false;
+  // Audio is sent to Twilio far faster than it plays; marks tell us when playback really ends.
+  let unplayedMarks = 0;
   const clientIp = clientIpFromUpgradeRequest(req);
   // Fetched once, in the "start" handler, and reused for every speak()
   // call on this connection (the greeting, replies, blocked-message
@@ -209,6 +220,10 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
         controller.signal,
         cachedTenant?.elevenlabsVoiceId,
       );
+      if (ws.readyState === ws.OPEN && !controller.signal.aborted) {
+        unplayedMarks += 1;
+        ws.send(JSON.stringify({ event: "mark", streamSid: activeStreamSid, mark: { name: "reply" } }));
+      }
     } catch (error) {
       // Specific, actionable diagnosis for the three failure modes that
       // actually happen in practice (bad/rotated key, quota, missing
@@ -280,8 +295,8 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
       });
       if (threat.blocked) {
         console.warn(`Threat Sentinel blocked a voice utterance from ${clientIp} (category=${threat.category}, score=${threat.score}).`);
-        appendTranscriptTurn(activeStreamSid, "agent", GENERIC_BLOCKED_REPLY);
-        await speak(activeStreamSid, GENERIC_BLOCKED_REPLY);
+        appendTranscriptTurn(activeStreamSid, "agent", VOICE_BLOCKED_REPLY);
+        await speak(activeStreamSid, VOICE_BLOCKED_REPLY);
         return null;
       }
 
@@ -312,6 +327,8 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
       return { llmLatencyMs, ttsFirstByteLatencyMs };
     } catch (error) {
       console.error(`Voice turn failed for call stream ${activeStreamSid}:`, error);
+      // Silence on a phone line sounds like a dropped call.
+      await speak(activeStreamSid, TURN_FAILED_REPLY).catch(() => undefined);
       return null;
     }
   }
@@ -327,17 +344,102 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
       return;
     }
 
+    if (parsed.event === "mark") {
+      unplayedMarks = Math.max(0, unplayedMarks - 1);
+      return;
+    }
+
     if (parsed.event === "start") {
+      if (streamSid) return;
       const { streamSid: sid, callSid, customParameters } = parsed.start;
       const tenantId = customParameters?.tenantId;
       const callerPhone = customParameters?.callerPhone;
-      if (!tenantId || !callerPhone) {
-        console.error(`Voice stream ${sid} started without tenantId/callerPhone parameters; closing.`);
+      const token = customParameters?.token;
+      if (!tenantId || !callerPhone || !token) {
+        console.error(`Voice stream ${sid} started without tenantId/callerPhone/token parameters; closing.`);
         ws.close();
         return;
       }
 
       streamSid = sid;
+
+      const runTurn = (): void => {
+        if (utteranceBuffer.trim().length === 0 && utteranceAudioChunks.length === 0) {
+          return;
+        }
+        if (turnInFlight || !sessionReady) {
+          turnPending = true;
+          return;
+        }
+        const turnStartedAt = Date.now();
+        const deepgramTranscript = utteranceBuffer.trim();
+        const audioSnapshot = utteranceAudioChunks.length > 0 ? Buffer.concat(utteranceAudioChunks) : null;
+        utteranceBuffer = "";
+        utteranceAudioChunks = [];
+        turnInFlight = true;
+        void (async () => {
+          // Whisper only runs when this tenant opted into the hybrid
+          // strategy (tenants.stt_strategy, free for every plan — see
+          // tenantSettings.ts) — it's a real extra network round-trip on
+          // top of Deepgram's own real-time transcript, which is exactly
+          // the "the agent takes too long to respond" tradeoff a tenant
+          // should choose deliberately, not have forced on them.
+          // Deepgram's own text is the fallback either way: when Whisper
+          // is off, when it can't produce a transcript (not configured,
+          // request failed/timed out, the buffered audio really was
+          // silence per its RMS gate), or when there's no tenant yet to
+          // build a prompt for. Never both silently dropped: if Whisper
+          // comes back empty, Deepgram's transcript (if any) still
+          // carries the turn.
+          let transcript = deepgramTranscript;
+          let whisperUsed = false;
+          let whisperLatencyMs: number | null = null;
+          if (cachedTenant?.sttStrategy === "whisper_hybrid" && audioSnapshot) {
+            whisperUsed = true;
+            // mu-law is exactly 1 byte/sample at Whisper's 8kHz — real
+            // audio duration, not an estimate.
+            void insertUsageEvent({ tenantId: cachedTenant.id, service: "groq_whisper", quantity: audioSnapshot.length / 8000, unit: "seconds" });
+            const whisperStartedAt = Date.now();
+            const whisperTranscript = await transcribeWithWhisper(audioSnapshot, cachedTenant, cachedServices);
+            whisperLatencyMs = Date.now() - whisperStartedAt;
+            if (whisperTranscript) {
+              transcript = whisperTranscript;
+            }
+          }
+          if (!transcript) {
+            return; // Both Whisper (if used) and Deepgram came up empty — nothing to act on this turn.
+          }
+
+          const timing = await handleUtterance(tenantId, callerPhone, transcript);
+
+          // Best-effort, fire-and-forget — see insertVoiceCallMetric's
+          // own header comment. Skipped entirely if the tenant lookup
+          // never resolved (tenant_id is required on this table); that's
+          // an edge case rare enough not to need a "log with no tenant"
+          // path the way service_failures has one.
+          if (cachedTenant) {
+            void insertVoiceCallMetric({
+              tenantId: cachedTenant.id,
+              streamSid: sid,
+              sttStrategy: cachedTenant.sttStrategy,
+              whisperUsed,
+              whisperLatencyMs,
+              llmLatencyMs: timing?.llmLatencyMs ?? null,
+              ttsFirstByteLatencyMs: timing?.ttsFirstByteLatencyMs ?? null,
+              totalTurnLatencyMs: Date.now() - turnStartedAt,
+            }).catch((error: unknown) => {
+              console.error(`Failed to record voice call metric for call ${sid}:`, error);
+            });
+          }
+        })().finally(() => {
+          turnInFlight = false;
+          // Anything said during that turn is answered now instead of being left waiting.
+          if (turnPending && utteranceBuffer.trim().length > 0 && ws.readyState === ws.OPEN) {
+            turnPending = false;
+            runTurn();
+          }
+        });
+      };
 
       // Session creation is awaited (not fire-and-forget) inside this IIFE
       // because the greeting that follows depends on it: appendTranscriptTurn
@@ -361,6 +463,12 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
         let tenant: Tenant | null;
         let services: Service[];
         try {
+          const { authToken } = await resolveTwilioCredentials(tenantId);
+          if (!verifyStreamToken(token, authToken, tenantId, callerPhone)) {
+            console.warn(`Voice stream ${sid} presented an invalid token; closing.`);
+            ws.close();
+            return;
+          }
           [, tenant, services] = await Promise.all([
             createCallSession({ callSid, streamSid: sid, tenantId, callerPhone }),
             getTenantById(tenantId).catch((error: unknown) => {
@@ -380,12 +488,18 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
         }
         cachedTenant = tenant;
         cachedServices = services;
+        sessionReady = true;
         const greeting = `${VOICE_DISCLOSURE} ${tenant ? getVoiceGreeting(tenant) : DEFAULT_VOICE_GREETING}`;
         appendTranscriptTurn(sid, "agent", greeting);
         try {
           await speak(sid, greeting);
         } catch (error) {
           console.error(`Failed to speak greeting for call stream ${sid}:`, error);
+        }
+        // The caller may have spoken before the session was ready.
+        if (turnPending) {
+          turnPending = false;
+          runTurn();
         }
       })();
 
@@ -401,82 +515,18 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
             utteranceBuffer = utteranceBuffer.length > 0 ? `${utteranceBuffer} ${text}` : text;
           }
         },
-        onUtteranceEnd: () => {
-          if (turnInFlight || (utteranceBuffer.trim().length === 0 && utteranceAudioChunks.length === 0)) {
-            return;
-          }
-          const turnStartedAt = Date.now();
-          const deepgramTranscript = utteranceBuffer.trim();
-          const audioSnapshot = utteranceAudioChunks.length > 0 ? Buffer.concat(utteranceAudioChunks) : null;
-          utteranceBuffer = "";
-          utteranceAudioChunks = [];
-          turnInFlight = true;
-          void (async () => {
-            // Whisper only runs when this tenant opted into the hybrid
-            // strategy (tenants.stt_strategy, free for every plan — see
-            // tenantSettings.ts) — it's a real extra network round-trip on
-            // top of Deepgram's own real-time transcript, which is exactly
-            // the "the agent takes too long to respond" tradeoff a tenant
-            // should choose deliberately, not have forced on them.
-            // Deepgram's own text is the fallback either way: when Whisper
-            // is off, when it can't produce a transcript (not configured,
-            // request failed/timed out, the buffered audio really was
-            // silence per its RMS gate), or when there's no tenant yet to
-            // build a prompt for. Never both silently dropped: if Whisper
-            // comes back empty, Deepgram's transcript (if any) still
-            // carries the turn.
-            let transcript = deepgramTranscript;
-            let whisperUsed = false;
-            let whisperLatencyMs: number | null = null;
-            if (cachedTenant?.sttStrategy === "whisper_hybrid" && audioSnapshot) {
-              whisperUsed = true;
-              // mu-law is exactly 1 byte/sample at Whisper's 8kHz — real
-              // audio duration, not an estimate.
-              void insertUsageEvent({ tenantId: cachedTenant.id, service: "groq_whisper", quantity: audioSnapshot.length / 8000, unit: "seconds" });
-              const whisperStartedAt = Date.now();
-              const whisperTranscript = await transcribeWithWhisper(audioSnapshot, cachedTenant, cachedServices);
-              whisperLatencyMs = Date.now() - whisperStartedAt;
-              if (whisperTranscript) {
-                transcript = whisperTranscript;
-              }
-            }
-            if (!transcript) {
-              return; // Both Whisper (if used) and Deepgram came up empty — nothing to act on this turn.
-            }
-
-            const timing = await handleUtterance(tenantId, callerPhone, transcript);
-
-            // Best-effort, fire-and-forget — see insertVoiceCallMetric's
-            // own header comment. Skipped entirely if the tenant lookup
-            // never resolved (tenant_id is required on this table); that's
-            // an edge case rare enough not to need a "log with no tenant"
-            // path the way service_failures has one.
-            if (cachedTenant) {
-              void insertVoiceCallMetric({
-                tenantId: cachedTenant.id,
-                streamSid: sid,
-                sttStrategy: cachedTenant.sttStrategy,
-                whisperUsed,
-                whisperLatencyMs,
-                llmLatencyMs: timing?.llmLatencyMs ?? null,
-                ttsFirstByteLatencyMs: timing?.ttsFirstByteLatencyMs ?? null,
-                totalTurnLatencyMs: Date.now() - turnStartedAt,
-              }).catch((error: unknown) => {
-                console.error(`Failed to record voice call metric for call ${sid}:`, error);
-              });
-            }
-          })().finally(() => {
-            turnInFlight = false;
-          });
-        },
+        onUtteranceEnd: runTurn,
         onSpeechStarted: () => {
           // A new utterance is starting — discard whatever silence/room
           // noise accumulated in the buffer since the last one ended, so
           // it never grows to cover dead air between turns.
-          utteranceAudioChunks = [];
+          // Mid-sentence pauses also fire this: only trim when nothing is pending.
+          if (utteranceBuffer.length === 0) {
+            utteranceAudioChunks = utteranceAudioChunks.slice(-PRE_ROLL_FRAMES);
+          }
           if (!streamSid) return;
           const wasSpeaking = interruptAgentSpeech(streamSid);
-          if (wasSpeaking) {
+          if (wasSpeaking || unplayedMarks > 0) {
             sendTwilioClear(ws, streamSid);
           }
         },

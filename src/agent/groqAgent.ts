@@ -18,6 +18,7 @@ import {
   insertConversationLog,
   insertKnowledgeGap,
   insertUsageEvent,
+  listAppointmentsInRange,
   listFaqs,
   listServices,
   SlotNoLongerAvailableError,
@@ -25,6 +26,7 @@ import {
   updateClientToneProfile,
 } from "../db/supabase.js";
 import { sanitizeUserInput } from "./guardrails.js";
+import { fromLocalWallTime, toLocalWallTime } from "./localTime.js";
 import { buildSystemPrompt, KNOWLEDGE_GAP_MARKER } from "./promptBuilder.js";
 import type {
   BookingChannel,
@@ -55,7 +57,9 @@ const GROQ_MODEL = "openai/gpt-oss-20b";
 const MAX_TOOL_ROUNDS = 4;
 const MAX_RETRIES = 2;
 const RETRY_BASE_DELAY_MS = 300;
-const MAX_SLOTS_RETURNED_TO_MODEL = 10;
+// 32 half-hour slots cover a 16h day; a lower cap hid every afternoon slot.
+const MAX_SLOTS_RETURNED_TO_MODEL = 32;
+const APPOINTMENT_LOOKAHEAD_MS = 90 * 24 * 60 * 60 * 1000;
 
 export class GroqUnavailableError extends Error {}
 
@@ -337,7 +341,7 @@ const CREATE_APPOINTMENT_TOOL: GroqToolDefinition = {
         client_name: { type: "string", description: "Full name of the client." },
         phone: { type: "string", description: "Client's phone number." },
         service_type: { type: "string", description: "The service being booked." },
-        datetime: { type: "string", description: "Appointment start time, ISO 8601." },
+        datetime: { type: "string", description: "Start time in the business's local time, YYYY-MM-DDTHH:mm, with no Z or offset." },
         duration_minutes: { type: "integer", description: "Appointment length in minutes." },
       },
       required: ["client_name", "phone", "service_type", "datetime", "duration_minutes"],
@@ -361,7 +365,19 @@ const CANCEL_APPOINTMENT_TOOL: GroqToolDefinition = {
   },
 };
 
+const FIND_MY_APPOINTMENTS_TOOL: GroqToolDefinition = {
+  type: "function",
+  function: {
+    name: "find_my_appointments",
+    description: "List this caller's upcoming confirmed appointments with their ids. Call it before cancel_appointment.",
+    parameters: { type: "object", properties: {}, required: [] },
+  },
+};
+
 const TOOLS = [CHECK_AVAILABLE_SLOTS_TOOL, CREATE_APPOINTMENT_TOOL, CANCEL_APPOINTMENT_TOOL];
+// Listing by phone number is only safe where the number is verified (Twilio
+// caller ID). The web widget lets anyone type any number.
+const VOICE_TOOLS = [...TOOLS, FIND_MY_APPOINTMENTS_TOOL];
 
 // ---------------------------------------------------------------------------
 // Tool execution
@@ -437,14 +453,17 @@ function calendarToolErrorPayload(error: unknown): string {
   });
 }
 
-async function executeCheckAvailableSlots(tenantId: string, rawArgs: unknown): Promise<string> {
+async function executeCheckAvailableSlots(tenant: Tenant, rawArgs: unknown): Promise<string> {
   if (!isCheckAvailableSlotsArgs(rawArgs)) {
     return JSON.stringify({ error: "Invalid arguments for check_available_slots." });
   }
   try {
-    const slots = await getAvailableSlots(tenantId, rawArgs.date, rawArgs.duration_minutes);
-    const available = slots.filter((slot) => slot.available).slice(0, MAX_SLOTS_RETURNED_TO_MODEL);
-    return JSON.stringify({ date: rawArgs.date, availableSlots: available });
+    const slots = await getAvailableSlots(tenant.id, rawArgs.date, rawArgs.duration_minutes);
+    const available = slots
+      .filter((slot) => slot.available && Date.parse(slot.start) > Date.now())
+      .slice(0, MAX_SLOTS_RETURNED_TO_MODEL)
+      .map((slot) => ({ start: toLocalWallTime(slot.start, tenant.timezone), end: toLocalWallTime(slot.end, tenant.timezone) }));
+    return JSON.stringify({ date: rawArgs.date, timezone: tenant.timezone, availableSlots: available });
   } catch (error) {
     return calendarToolErrorPayload(error);
   }
@@ -457,7 +476,7 @@ interface TurnOutcome {
 }
 
 async function executeCreateAppointment(
-  tenantId: string,
+  tenant: Tenant,
   rawArgs: unknown,
   bookingChannel: BookingChannel,
   outcome: TurnOutcome,
@@ -465,29 +484,66 @@ async function executeCreateAppointment(
   if (!isCreateAppointmentArgs(rawArgs)) {
     return JSON.stringify({ error: "Invalid arguments for create_appointment." });
   }
+  const start = fromLocalWallTime(rawArgs.datetime, tenant.timezone);
+  if (!start || start.getTime() <= Date.now()) {
+    return JSON.stringify({ error: "invalid_datetime", guidance: "That time is unreadable or already past. Ask for another time." });
+  }
+  // The model can propose any time it likes, so enforce working hours here.
+  const end = new Date(start.getTime() + rawArgs.duration_minutes * 60_000);
+  const localStart = toLocalWallTime(start.toISOString(), tenant.timezone);
+  const localEnd = toLocalWallTime(end.toISOString(), tenant.timezone);
+  const weekdays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"] as const;
+  const weekday = weekdays[new Date(`${localStart.slice(0, 10)}T00:00:00Z`).getUTCDay()];
+  const hours = weekday ? tenant.workingHours[weekday] : null;
+  if (
+    !hours ||
+    localStart.slice(11) < hours.start ||
+    localEnd.slice(11) > hours.end ||
+    localEnd.slice(0, 10) !== localStart.slice(0, 10)
+  ) {
+    return JSON.stringify({ error: "outside_working_hours", guidance: "The business is closed then. Check available slots and offer one." });
+  }
   try {
-    const confirmation = await bookSlot(tenantId, {
+    const confirmation = await bookSlot(tenant.id, {
       phoneNumber: rawArgs.phone,
       fullName: rawArgs.client_name,
       serviceType: rawArgs.service_type,
-      startTime: rawArgs.datetime,
+      startTime: start.toISOString(),
       durationMinutes: rawArgs.duration_minutes,
       bookingChannel,
     });
     outcome.createdAppointmentId = confirmation.appointmentId;
-    return JSON.stringify({ confirmed: true, ...confirmation });
+    return JSON.stringify({ confirmed: true, ...confirmation, startTime: localStart });
   } catch (error) {
     return calendarToolErrorPayload(error);
   }
 }
 
-async function executeCancelAppointment(tenant: Tenant, rawArgs: unknown, outcome: TurnOutcome): Promise<string> {
+async function executeFindMyAppointments(tenant: Tenant, clientId: string): Promise<string> {
+  try {
+    const now = Date.now();
+    const appointments = await listAppointmentsInRange(
+      tenant.id,
+      new Date(now).toISOString(),
+      new Date(now + APPOINTMENT_LOOKAHEAD_MS).toISOString(),
+    );
+    return JSON.stringify({
+      appointments: appointments
+        .filter((a) => a.clientId === clientId && a.status === "confirmed")
+        .map((a) => ({ appointment_id: a.id, service: a.serviceType, start: toLocalWallTime(a.startTime, tenant.timezone) })),
+    });
+  } catch (error) {
+    return calendarToolErrorPayload(error);
+  }
+}
+
+async function executeCancelAppointment(tenant: Tenant, clientId: string, rawArgs: unknown, outcome: TurnOutcome): Promise<string> {
   if (!isCancelAppointmentArgs(rawArgs)) {
     return JSON.stringify({ error: "Invalid arguments for cancel_appointment." });
   }
   try {
     const appointment = await getAppointmentById(tenant.id, rawArgs.appointment_id);
-    if (!appointment) {
+    if (!appointment || appointment.clientId !== clientId) {
       return JSON.stringify({ error: `No appointment found with id ${rawArgs.appointment_id}.` });
     }
     if (appointment.googleEventId) {
@@ -507,6 +563,7 @@ async function executeToolCall(
   actionsTaken: string[],
   bookingChannel: BookingChannel,
   outcome: TurnOutcome,
+  caller: { id: string; phone: string },
 ): Promise<GroqMessage> {
   let rawArgs: unknown;
   try {
@@ -518,16 +575,26 @@ async function executeToolCall(
   let resultContent: string;
   switch (toolCall.function.name) {
     case "check_available_slots":
-      resultContent = await executeCheckAvailableSlots(tenant.id, rawArgs);
+      resultContent = await executeCheckAvailableSlots(tenant, rawArgs);
       actionsTaken.push("checked_available_slots");
       break;
     case "create_appointment":
-      resultContent = await executeCreateAppointment(tenant.id, rawArgs, bookingChannel, outcome);
+      // On a call the number is already known; never book under a number the model guessed.
+      if (bookingChannel === "ai_voice" && typeof rawArgs === "object" && rawArgs !== null) {
+        rawArgs = { ...rawArgs, phone: caller.phone };
+      }
+      resultContent = await executeCreateAppointment(tenant, rawArgs, bookingChannel, outcome);
       actionsTaken.push("created_appointment");
       break;
     case "cancel_appointment":
-      resultContent = await executeCancelAppointment(tenant, rawArgs, outcome);
+      resultContent = await executeCancelAppointment(tenant, caller.id, rawArgs, outcome);
       actionsTaken.push("cancelled_appointment");
+      break;
+    case "find_my_appointments":
+      resultContent =
+        bookingChannel === "ai_voice"
+          ? await executeFindMyAppointments(tenant, caller.id)
+          : JSON.stringify({ error: "Not available on this channel." });
       break;
     default:
       resultContent = JSON.stringify({ error: `Unknown tool "${toolCall.function.name}".` });
@@ -542,9 +609,7 @@ async function executeToolCall(
 
 function fallbackResult(toneAssessment: ToneAssessment): ProcessMessageResult {
   return {
-    reply:
-      "I'm having trouble reaching our scheduling assistant right now. Please try again in a moment, " +
-      "or call us directly and we'll help you right away.",
+    reply: "Am o problemă tehnică în acest moment. Vă rog să încercați din nou peste puțin timp sau să ne sunați direct.",
     toneAssessment,
     actionsTaken: [],
   };
@@ -631,7 +696,7 @@ export async function processClientMessage(
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
       const isLastRound = round === MAX_TOOL_ROUNDS - 1;
       const response = await callGroq(conversation, {
-        tools: TOOLS,
+        tools: channel === "ai_voice" ? VOICE_TOOLS : TOOLS,
         toolChoice: isLastRound ? "none" : "auto",
         tenantId,
       });
@@ -642,7 +707,7 @@ export async function processClientMessage(
 
       conversation.push(response);
       for (const toolCall of response.tool_calls) {
-        conversation.push(await executeToolCall(tenant, toolCall, actionsTaken, channel, outcome));
+        conversation.push(await executeToolCall(tenant, toolCall, actionsTaken, channel, outcome, { id: clientProfile.id, phone: clientPhone }));
       }
     }
 

@@ -147,6 +147,8 @@ let fetchQueue: Response[] = [];
 let capturedRequestBodies: Record<string, unknown>[] = [];
 
 beforeEach(() => {
+  // Friday 08:00 in New York: keeps the fixture dates in the future.
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-08-14T12:00:00.000Z") });
   process.env["GROQ_API_KEY"] = "test-key";
   fetchQueue = [];
   capturedRequestBodies = [];
@@ -178,6 +180,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -189,17 +192,17 @@ describe("Scenario A: dentist appointment booking flow", () => {
   it("checks availability and offers slots for a same-day request", async () => {
     fetchQueue.push(
       toneResponse({ urgency: 2, formality: 3, sentiment: "neutral", toneNote: "Relaxed, planning ahead." }),
-      toolCallResponse([{ name: "check_available_slots", args: { date: "2026-08-16", service_type: "dentist checkup", duration_minutes: 30 } }]),
+      toolCallResponse([{ name: "check_available_slots", args: { date: "2026-08-17", service_type: "dentist checkup", duration_minutes: 30 } }]),
       textResponse("We have 2:00 PM and 3:00 PM open tomorrow for a dentist checkup — which works better for you?"),
     );
     getAvailableSlots.mockResolvedValue([
-      { start: "2026-08-16T18:00:00.000Z", end: "2026-08-16T18:30:00.000Z", available: true },
-      { start: "2026-08-16T19:00:00.000Z", end: "2026-08-16T19:30:00.000Z", available: true },
+      { start: "2026-08-17T18:00:00.000Z", end: "2026-08-17T18:30:00.000Z", available: true },
+      { start: "2026-08-17T19:00:00.000Z", end: "2026-08-17T19:30:00.000Z", available: true },
     ]);
 
     const result = await processClientMessage(TENANT_ID, CLIENT_PHONE, "Hi, I need a dentist appointment tomorrow afternoon.");
 
-    expect(getAvailableSlots).toHaveBeenCalledWith(TENANT_ID, "2026-08-16", 30);
+    expect(getAvailableSlots).toHaveBeenCalledWith(TENANT_ID, "2026-08-17", 30);
     expect(result.actionsTaken).toEqual(["checked_available_slots"]);
     expect(result.reply).toContain("2:00 PM");
     expect(result.toneAssessment).toEqual({ urgency: 2, formality: 3, sentiment: "neutral", toneNote: "Relaxed, planning ahead." });
@@ -215,14 +218,14 @@ describe("Scenario A: dentist appointment booking flow", () => {
             client_name: "Jane Doe",
             phone: CLIENT_PHONE,
             service_type: "dentist checkup",
-            datetime: "2026-08-16T18:00:00.000Z",
+            datetime: "2026-08-17T14:00",
             duration_minutes: 30,
           },
         },
       ]),
       textResponse("You're all set for 2:00 PM tomorrow! See you then."),
     );
-    bookSlot.mockResolvedValue({ appointmentId: "appt_123", eventId: "evt_123", startTime: "2026-08-16T18:00:00.000Z" });
+    bookSlot.mockResolvedValue({ appointmentId: "appt_123", eventId: "evt_123", startTime: "2026-08-17T18:00:00.000Z" });
 
     const result = await processClientMessage(TENANT_ID, CLIENT_PHONE, "2pm works, book it under Jane Doe please.");
 
@@ -230,7 +233,7 @@ describe("Scenario A: dentist appointment booking flow", () => {
       phoneNumber: CLIENT_PHONE,
       fullName: "Jane Doe",
       serviceType: "dentist checkup",
-      startTime: "2026-08-16T18:00:00.000Z",
+      startTime: "2026-08-17T18:00:00.000Z",
       durationMinutes: 30,
       bookingChannel: "ai_chat",
     });
@@ -248,7 +251,7 @@ describe("Scenario B: urgent message adapts tone and books immediately", () => {
   it("detects urgency 5, feeds it into the prompt, and books without extra back-and-forth", async () => {
     fetchQueue.push(
       toneResponse({ urgency: 5, formality: 2, sentiment: "frustrated", toneNote: "Demanding immediate action." }),
-      toolCallResponse([{ name: "check_available_slots", args: { date: "2026-08-15", service_type: "emergency visit", duration_minutes: 30 } }]),
+      toolCallResponse([{ name: "check_available_slots", args: { date: "2026-08-14", service_type: "emergency visit", duration_minutes: 30 } }]),
       toolCallResponse([
         {
           name: "create_appointment",
@@ -256,15 +259,15 @@ describe("Scenario B: urgent message adapts tone and books immediately", () => {
             client_name: "Unknown",
             phone: CLIENT_PHONE,
             service_type: "emergency visit",
-            datetime: "2026-08-15T15:00:00.000Z",
+            datetime: "2026-08-14T11:00",
             duration_minutes: 30,
           },
         },
       ]),
       textResponse("Booked — you're in at the next available slot today."),
     );
-    getAvailableSlots.mockResolvedValue([{ start: "2026-08-15T15:00:00.000Z", end: "2026-08-15T15:30:00.000Z", available: true }]);
-    bookSlot.mockResolvedValue({ appointmentId: "appt_999", eventId: "evt_999", startTime: "2026-08-15T15:00:00.000Z" });
+    getAvailableSlots.mockResolvedValue([{ start: "2026-08-14T15:00:00.000Z", end: "2026-08-14T15:30:00.000Z", available: true }]);
+    bookSlot.mockResolvedValue({ appointmentId: "appt_999", eventId: "evt_999", startTime: "2026-08-14T15:00:00.000Z" });
 
     const result = await processClientMessage(TENANT_ID, CLIENT_PHONE, "I need this fixed right now!!!");
 

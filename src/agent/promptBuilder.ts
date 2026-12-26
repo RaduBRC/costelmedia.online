@@ -389,7 +389,8 @@ export function buildSystemPrompt(
     `Timezone: ${tenant.timezone}. Use check_available_slots before proposing times — never invent ` +
       "availability. Use create_appointment only once the client has confirmed a specific slot, service " +
       "type, and their name. Use cancel_appointment when a client asks to cancel or no longer needs a " +
-      "booked appointment, and confirm the cancellation back to them.",
+      "booked appointment, and confirm the cancellation back to them. All times in tool results and tool " +
+      "arguments are local business time.",
     // Not voice-specific (VOICE_MANNERS_BLOCK below already pins voice to
     // Romanian regardless of this) — this is for ai_chat/widget/SMS,
     // where nothing previously told the model to mirror the client's
@@ -424,6 +425,10 @@ export function buildSystemPrompt(
 
   if (channel === "ai_voice") {
     lines.push(VOICE_MANNERS_BLOCK);
+    lines.push(
+      "You already have the caller's phone number from the call, so never ask for it. To cancel, call " +
+        "find_my_appointments first and confirm which appointment they mean.",
+    );
   }
 
   // Additive, not a replacement — see the column's own comment
