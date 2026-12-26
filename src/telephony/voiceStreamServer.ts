@@ -57,6 +57,8 @@ const VOICE_STREAM_PATH = "/api/v1/voice/stream";
 // (e.g. the row was deleted mid-call) — getVoiceGreeting's business-type
 // variants (promptBuilder.ts) are what plays under normal operation.
 const DEFAULT_VOICE_GREETING = "Bună ziua! Bine ați venit. Cu ce vă pot ajuta astăzi?";
+// Spoken before every greeting, including a tenant's custom one.
+const VOICE_DISCLOSURE = "Sunt un asistent virtual, iar discuția este transcrisă.";
 
 // ---------------------------------------------------------------------------
 // Connection rate limiting
@@ -378,7 +380,7 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
         }
         cachedTenant = tenant;
         cachedServices = services;
-        const greeting = tenant ? getVoiceGreeting(tenant) : DEFAULT_VOICE_GREETING;
+        const greeting = `${VOICE_DISCLOSURE} ${tenant ? getVoiceGreeting(tenant) : DEFAULT_VOICE_GREETING}`;
         appendTranscriptTurn(sid, "agent", greeting);
         try {
           await speak(sid, greeting);

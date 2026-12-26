@@ -70,10 +70,13 @@ export function openDeepgramStream(callbacks: DeepgramStreamCallbacks): Deepgram
   }
   const model = process.env["DEEPGRAM_MODEL"] ?? "nova-2";
 
+  // Deepgram defaults to English when no language is sent.
+  const language = process.env["DEEPGRAM_LANGUAGE"] ?? "ro";
+
   const url =
     `${DEEPGRAM_LISTEN_URL}?encoding=mulaw&sample_rate=8000&channels=1` +
     `&interim_results=true&endpointing=${ENDPOINTING_MS}&utterance_end_ms=${UTTERANCE_END_MS}&vad_events=true&punctuate=true` +
-    `&model=${encodeURIComponent(model)}`;
+    `&model=${encodeURIComponent(model)}&language=${encodeURIComponent(language)}`;
 
   const socket = new WebSocket(url, { headers: { Authorization: `Token ${apiKey}` } });
   let isOpen = false;
